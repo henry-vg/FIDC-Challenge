@@ -1,0 +1,110 @@
+services:
+  minio:
+    image: minio/minio
+    container_name: fidc-minio
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://minio:9000/minio/health/live" ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mc:
+    image: minio/mc
+    container_name: fidc-minio-mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minio minio123 &&
+      mc mb -p local/fidc-bucket || true &&
+      mc stat local/fidc-bucket &&
+      sleep 3600
+      "
+  redis:
+    image: redis
+    container_name: fidc-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fidc-api
+    command: >
+      gunicorn -w 1 -b 0.0.0.0:5000 main:app
+    environment:
+      CONFIG_ENVIRONMENT: DEV
+      CONFIG_FLASK_HOST: 0.0.0.0
+      CONFIG_FLASK_PORT: 5000
+      CONFIG_FLASK_DEBUG: True
+      CONFIG_LOG_LEVEL: DEBUG
+      CONFIG_LOG_JSON_FORMAT: False
+      CONFIG_LOG_STREAM: True
+      CONFIG_LOG_FILENAME: fidc-challenge.log
+      CONFIG_LOG_INCLUDE_STACK: False
+      CONFIG_DATABASE_URL: sqlite:////data/fidc.db
+      CONFIG_PRICE_API_URL: http://api:5000/v1/mock
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      CONFIG_S3_ENDPOINT_URL: "http://minio:9000"
+      CONFIG_S3_ACCESS_KEY: "minio"
+      CONFIG_S3_SECRET_KEY: "minio123"
+      CONFIG_S3_BUCKET: "fidc-bucket"
+    volumes:
+      - ./:/app
+      - dbdata:/data
+      - exports:/exports
+    ports:
+      - "5000:5000"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fidc-worker
+    command: >
+      celery -A src.celery_app.celery_app worker -l info
+    environment:
+      CONFIG_ENVIRONMENT: DEV
+      CONFIG_DATABASE_URL: sqlite:////data/fidc.db
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      CONFIG_PRICE_API_URL: http://api:5000/v1/mock
+      CONFIG_EXPORT_DIR: /exports
+      CONFIG_S3_ENDPOINT_URL: "http://minio:9000"
+      CONFIG_S3_ACCESS_KEY: "minio"
+      CONFIG_S3_SECRET_KEY: "minio123"
+      CONFIG_S3_BUCKET: "fidc-bucket"
+    volumes:
+      - ./:/app
+      - dbdata:/data
+      - exports:/exports
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+volumes:
+  dbdata: {}
+  exports: {}
+  minio-data: {}
